@@ -1,0 +1,33 @@
+schema_version: 1
+workspace_root: ..
+
+project:
+  id: ben10-alien-force-ntsc-u
+  display_name: Ben 10 - Alien Force (USA)
+
+memory:
+  base: 0x80000000
+  size: 0x01800000
+  sda_base: 0x8051AC80
+  sda2_base: 0x8051D7C0
+
+inputs:
+  dol:
+    path: work/ben10-disc/sys/main.dol
+    sha256: d18cc2970681031a568055bc3d3e795f837d578eca11a4b0ba6dfbfdeace1262
+
+translation:
+  allow_unsupported_instructions: false
+  function_map:
+    path: work/ben10-functions.txt
+
+runtime:
+  native_abi_directories: []
+
+output:
+  root: work/ben10-recomp
+  functions: functions
+  runtime_config: RuntimeConfig.h
+  data_initializer: data_sections_init.cpp
+  base_manifest: base/base_manifest.json
+

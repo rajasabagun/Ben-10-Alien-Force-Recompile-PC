@@ -1,0 +1,32 @@
+# Game disc & extracted assets (copyrighted)
+work/ben10-disc/
+*.iso
+*.wbfs
+*.rvz
+*.dol
+*.thp
+
+# Build outputs, binaries, and translated static libs
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.exp
+outputs/aurora-probe/
+work/ben10-aurora-cache/
+work/build*/
+build/
+out/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+build.ninja
+.ninja_deps
+.ninja_log
+
+# Runtime saves & logs
+ben10-saves.bin
+*.log
+*.trace
