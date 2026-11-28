@@ -14,8 +14,17 @@ work/ben10-disc/
 *.pdb
 *.ilk
 *.exp
+*.zip
 outputs/aurora-probe/
 work/ben10-aurora-cache/
+work/ben10-aurora-build*/
+work/ben10-native-build*/
+work/ben10-recomp/
+work/ben10-transition-test-cache/
+work/ben10-save-restart-test/
+work/net8-ref/
+work/toml/
+work/yaml/
 work/build*/
 build/
 out/
@@ -26,7 +35,9 @@ build.ninja
 .ninja_deps
 .ninja_log
 
-# Runtime saves & logs
+# Runtime saves, screenshots & logs
 ben10-saves.bin
+work/*.png
+work/*.bin
 *.log
 *.trace
