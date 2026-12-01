@@ -454,17 +454,27 @@ void Ben10ServiceYieldAudio(CpuContext* cpu, const char* checkpoint) {
 namespace {
 void WaitUntilRetraceDeadline(AudioClock::time_point deadline) {
     using TimerTicks = std::chrono::duration<int64_t, std::ratio<1, 10000000>>;
+    using namespace std::chrono;
     const auto remaining = deadline - AudioClock::now();
     if (remaining <= AudioClock::duration::zero()) return;
-    static const std::unique_ptr<void, decltype(&CloseHandle)> timer(
-        CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                               TIMER_MODIFY_STATE | SYNCHRONIZE),
-        CloseHandle);
-    LARGE_INTEGER due{};
-    due.QuadPart = -std::chrono::ceil<TimerTicks>(remaining).count();
-    if (timer && SetWaitableTimer(timer.get(), &due, 0, nullptr, nullptr, FALSE) &&
-        WaitForSingleObject(timer.get(), INFINITE) == WAIT_OBJECT_0) return;
-    std::this_thread::sleep_until(deadline);
+    // Sleep via high-res timer until 1ms before deadline, then spin-wait for sub-ms precision.
+    constexpr auto spinWindow = milliseconds{1};
+    if (remaining > spinWindow) {
+        static const std::unique_ptr<void, decltype(&CloseHandle)> timer(
+            CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                   TIMER_MODIFY_STATE | SYNCHRONIZE),
+            CloseHandle);
+        LARGE_INTEGER due{};
+        due.QuadPart = -std::chrono::ceil<TimerTicks>(remaining - spinWindow).count();
+        if (timer && SetWaitableTimer(timer.get(), &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer.get(), INFINITE);
+        } else {
+            std::this_thread::sleep_until(deadline - spinWindow);
+        }
+    }
+    while (AudioClock::now() < deadline) {
+        YieldProcessor();
+    }
 }
 }
 

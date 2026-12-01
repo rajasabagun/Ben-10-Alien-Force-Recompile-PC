@@ -13,6 +13,7 @@
 #include <vector>
 #include <stdexcept>
 #include <thread>
+#include <windows.h>
 
 bool Ben10HasIosReplies();
 void Ben10ServiceAudioDma(CpuContext*, uint32_t, const char*);
@@ -375,28 +376,65 @@ void Ben10CompleteIdleGx(CpuContext* cpu, uint32_t stack) {
     if (!continuousGx || liveDisplayCopies < 5) std::fprintf(stderr, "Delivered GX draw-done.\n");
 }
 
+namespace {
+void* mainFiber = nullptr;
+void* loaderFiber = nullptr;
+bool loaderFiberDone = false;
+CpuContext loaderFiberCpu{};
+uint32_t loaderFiberObj = 0;
+uint32_t loaderFiberVtable = 0;
+
+void EnsureMainFiber() {
+    if (!mainFiber) {
+        mainFiber = IsThreadAFiber() ? GetCurrentFiber() : ConvertThreadToFiber(nullptr);
+    }
+}
+
+void CALLBACK LoaderFiberEntry(void*) {
+    Memory::Write8(loaderFiberObj + 812, 1);
+    InvokeIndirectCpu(0x8015fce4u, &loaderFiberCpu);
+    Memory::Write8(loaderFiberObj + 812, 0);
+    loaderFiberCpu.gpr[3] = loaderFiberObj;
+    InvokeIndirectCpu(Memory::Read32(loaderFiberVtable + 16), &loaderFiberCpu);
+    loaderFiberDone = true;
+    SwitchToFiber(mainFiber);
+}
+
+void PumpLoaderFiber() {
+    if (loaderFiber && !loaderFiberDone && GetCurrentFiber() == mainFiber) {
+        SwitchToFiber(loaderFiber);
+    }
+    if (loaderFiber && loaderFiberDone && GetCurrentFiber() == mainFiber) {
+        DeleteFiber(loaderFiber);
+        loaderFiber = nullptr;
+        loaderFiberDone = false;
+        std::fprintf(stderr, "Game startup background loader phase returned.\n");
+    }
+}
+}
+
 bool Ben10RunStartupLoader(CpuContext* cpu) {
     if (!extendedGx) return false;
     const auto loader = cpu->gpr[3];
     if (loader > UINT32_MAX - 813 || !Memory::Contains(loader, 813)) return false;
     const auto vtable = Memory::Read32(loader);
     if (!Memory::Contains(vtable, 20) || Memory::Read32(vtable + 12) != 0x8015fce4u) return false;
-    if (Memory::Read8(loader + 812)) {
+    if (Memory::Read8(loader + 812) || loaderFiber != nullptr) {
         throw std::runtime_error("Background loader was started while already running.");
     }
     backgroundLoader = loader;
-    std::fprintf(stderr, "Running background loader: caller=%08x object=%08x thread=%08x.\n",
+    std::fprintf(stderr, "Running background loader (fiber): caller=%08x object=%08x thread=%08x.\n",
                  cpu->lr, loader, Memory::Read32(loader + 4));
-    // Execute gcBackgroundLoader synchronously while the guest scheduler is unavailable.
-    CpuContext worker = *cpu;
-    Memory::Write8(loader + 812, 1);
-    InvokeIndirectCpu(0x8015fce4u, &worker);
-    Memory::Write8(loader + 812, 0);
-    Ben10ServiceCheckpointAudio(cpu, cpu->gpr[1], "loader worker returned");
-    worker.gpr[3] = loader;
-    InvokeIndirectCpu(Memory::Read32(vtable + 16), &worker);
-    Ben10ServiceCheckpointAudio(cpu, cpu->gpr[1], "loader completion returned");
-    std::fprintf(stderr, "Game startup background loader phase returned.\n");
+    EnsureMainFiber();
+    loaderFiberCpu = *cpu;
+    loaderFiberObj = loader;
+    loaderFiberVtable = vtable;
+    loaderFiberDone = false;
+    loaderFiber = CreateFiber(0, LoaderFiberEntry, nullptr);
+    if (!loaderFiber) {
+        throw std::runtime_error("Failed to create background loader fiber.");
+    }
+    PumpLoaderFiber();
     return true;
 }
 namespace {
@@ -433,7 +471,13 @@ bool Ben10YieldLoaderWait(CpuContext* cpu) {
     }
     CpuContext callback = *cpu;
     Ben10DrainIosReplies(&callback);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (loaderFiber && !loaderFiberDone && GetCurrentFiber() == mainFiber) {
+        PumpLoaderFiber();
+    } else if (loaderFiber && GetCurrentFiber() == loaderFiber) {
+        SwitchToFiber(mainFiber);
+    } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     static bool reported = false;
     if (!reported) {
         std::fprintf(stderr, "Servicing loader wait without switching guest stacks.\n");
@@ -487,6 +531,7 @@ void Ben10DeliverViRetrace(CpuContext* cpu, uint32_t stack) {
         }
     }
     // This boot-only pump delivers one field through the SDK's VI handler.
+    PumpLoaderFiber();
     Ben10WaitForViAudio(cpu, stack);
     const auto counter = cpu->gpr[13] - 23092;
     const auto previous = Memory::Read32(counter);
