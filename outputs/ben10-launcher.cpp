@@ -10,6 +10,7 @@
 #include <commctrl.h>
 #include <filesystem>
 #include <string>
+#include <thread>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -25,12 +26,15 @@ constexpr int kIdExtractDisc = 107;
 constexpr int kIdPlayBtn = 104;
 constexpr int kIdStatusText = 105;
 constexpr int kIdDiscPathText = 106;
+constexpr int kIdProgress = 107;
+constexpr UINT kMsgGameExited = WM_APP + 1;
 
 HWND hBackendCombo = nullptr;
 HWND hAudioCheck = nullptr;
 HWND hStatusText = nullptr;
 HWND hDiscPathText = nullptr;
 HWND hPlayBtn = nullptr;
+HWND hProgress = nullptr;
 
 std::filesystem::path exeDir;
 std::filesystem::path discDir;
@@ -153,15 +157,17 @@ void LaunchGame(HWND owner) {
 
     EnableWindow(hPlayBtn, FALSE);
     SetWindowTextW(hPlayBtn, L"Game Sedang Berjalan...");
-    ShowWindow(owner, SW_MINIMIZE);
+    ShowWindow(hProgress, SW_SHOW);
+    SendMessageW(hProgress, PBM_SETMARQUEE, TRUE, 30);
 
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-
-    ShowWindow(owner, SW_RESTORE);
-    SetWindowTextW(hPlayBtn, L"Play Game");
-    UpdateDiscStatus();
+    HANDLE hProcess = pi.hProcess;
+    HANDLE hThread = pi.hThread;
+    std::thread([owner, hProcess, hThread]() {
+        WaitForSingleObject(hProcess, INFINITE);
+        CloseHandle(hProcess);
+        CloseHandle(hThread);
+        PostMessageW(owner, kMsgGameExited, 0, 0);
+    }).detach();
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
