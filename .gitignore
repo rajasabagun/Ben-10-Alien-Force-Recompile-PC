@@ -16,6 +16,14 @@ work/ben10-disc/
 *.exp
 *.zip
 outputs/aurora-probe/
+
+# Keep the downloadable Windows runtime; the game disc remains excluded above.
+!outputs/ben10-boot.exe
+!outputs/Ben10-Launcher.exe
+!outputs/ben10-translated.lib
+!outputs/aurora-probe/
+!outputs/aurora-probe/*.exe
+!outputs/aurora-probe/*.dll
 work/ben10-aurora-cache/
 work/ben10-aurora-build*/
 work/ben10-native-build*/

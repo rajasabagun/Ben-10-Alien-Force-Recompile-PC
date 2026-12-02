@@ -1,0 +1,2 @@
+outputs/ben10-boot.exe filter=lfs diff=lfs merge=lfs -text
+outputs/ben10-translated.lib filter=lfs diff=lfs merge=lfs -text
