@@ -21,6 +21,7 @@ namespace {
 constexpr int kIdBackendCombo = 101;
 constexpr int kIdAudioCheck = 102;
 constexpr int kIdBrowseDisc = 103;
+constexpr int kIdExtractDisc = 107;
 constexpr int kIdPlayBtn = 104;
 constexpr int kIdStatusText = 105;
 constexpr int kIdDiscPathText = 106;
@@ -77,6 +78,47 @@ void BrowseForDiscFolder(HWND owner) {
         }
         dlg->Release();
     }
+}
+
+void ExtractDiscImage(HWND owner) {
+    IFileOpenDialog* dlg = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg)))) return;
+    COMDLG_FILTERSPEC filters[] = {
+        {L"Wii disc images", L"*.iso;*.wbfs;*.rvz"},
+        {L"All files", L"*.*"}
+    };
+    dlg->SetFileTypes(2, filters);
+    dlg->SetTitle(L"Select your legally owned Ben 10 ISO, WBFS, or RVZ");
+    if (SUCCEEDED(dlg->Show(owner))) {
+        IShellItem* item = nullptr;
+        PWSTR path = nullptr;
+        if (SUCCEEDED(dlg->GetResult(&item)) && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+            const auto image = std::filesystem::path(path);
+            const auto tool = exeDir.parent_path() / L"work" / L"nodtool.exe";
+            discDir = exeDir.parent_path() / L"work" / L"ben10-disc";
+            std::filesystem::create_directories(discDir);
+            if (!std::filesystem::exists(tool)) {
+                MessageBoxW(owner, L"work\\nodtool.exe is missing. Download the project tools or extract the disc with Dolphin.", L"Extraction tool missing", MB_ICONERROR);
+            } else {
+                SetWindowTextW(hStatusText, L"Extracting disc... please wait");
+                EnableWindow(hPlayBtn, FALSE);
+                std::wstring cmd = L"\"" + tool.wstring() + L"\" extract \"" + image.wstring() + L"\" \"" + discDir.wstring() + L"\"";
+                STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+                if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, tool.parent_path().c_str(), &si, &pi)) {
+                    WaitForSingleObject(pi.hProcess, INFINITE);
+                    DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
+                    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+                    if (code != 0) MessageBoxW(owner, L"Disc extraction failed. Verify the image is a Ben 10 Alien Force RWTEG9 disc.", L"Extraction failed", MB_ICONERROR);
+                } else {
+                    MessageBoxW(owner, L"Could not start nodtool.exe.", L"Extraction failed", MB_ICONERROR);
+                }
+                UpdateDiscStatus();
+            }
+            CoTaskMemFree(path);
+        }
+        if (item) item->Release();
+    }
+    dlg->Release();
 }
 
 void LaunchGame(HWND owner) {
@@ -138,24 +180,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         makeCtrl(L"STATIC", L"Ben 10: Alien Force (Wii RWTEG9) - PC Recompile", SS_LEFT, 20, 16, 420, 20, 0);
         hStatusText = makeCtrl(L"STATIC", L"", SS_LEFT, 20, 44, 420, 20, kIdStatusText);
         hDiscPathText = makeCtrl(L"EDIT", L"", ES_READONLY | ES_AUTOHSCROLL | WS_BORDER, 20, 68, 320, 24, kIdDiscPathText);
-        makeCtrl(L"BUTTON", L"Pilih Disc...", BS_PUSHBUTTON, 350, 68, 90, 24, kIdBrowseDisc);
+        makeCtrl(L"BUTTON", L"Choose Folder", BS_PUSHBUTTON, 350, 68, 90, 24, kIdBrowseDisc);
+        makeCtrl(L"BUTTON", L"Extract ISO/RVZ...", BS_PUSHBUTTON, 20, 96, 150, 24, kIdExtractDisc);
 
-        makeCtrl(L"STATIC", L"Backend Grafis:", SS_LEFT, 20, 108, 100, 20, 0);
-        hBackendCombo = makeCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 125, 105, 150, 100, kIdBackendCombo);
+        makeCtrl(L"STATIC", L"Graphics backend:", SS_LEFT, 20, 132, 100, 20, 0);
+        hBackendCombo = makeCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 125, 129, 150, 100, kIdBackendCombo);
         SendMessageW(hBackendCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Vulkan (Default)"));
         SendMessageW(hBackendCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Direct3D 12 (D3D12)"));
         SendMessageW(hBackendCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Direct3D 11 (D3D11)"));
         SendMessageW(hBackendCombo, CB_SETCURSEL, 0, 0);
 
-        hAudioCheck = makeCtrl(L"BUTTON", L"Aktifkan Audio", BS_AUTOCHECKBOX, 295, 107, 140, 20, kIdAudioCheck);
+        hAudioCheck = makeCtrl(L"BUTTON", L"Enable audio", BS_AUTOCHECKBOX, 295, 131, 140, 20, kIdAudioCheck);
         SendMessageW(hAudioCheck, BM_SETCHECK, BST_CHECKED, 0);
 
-        hPlayBtn = makeCtrl(L"BUTTON", L"Play Game", BS_DEFPUSHBUTTON, 20, 148, 420, 36, kIdPlayBtn);
+        hPlayBtn = makeCtrl(L"BUTTON", L"Play Game", BS_DEFPUSHBUTTON, 20, 172, 420, 36, kIdPlayBtn);
         UpdateDiscStatus();
         return 0;
     }
     case WM_COMMAND:
         if (LOWORD(wp) == kIdBrowseDisc) BrowseForDiscFolder(hwnd);
+        if (LOWORD(wp) == kIdExtractDisc) ExtractDiscImage(hwnd);
         if (LOWORD(wp) == kIdPlayBtn) LaunchGame(hwnd);
         return 0;
     case WM_DESTROY:
@@ -184,7 +228,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
 
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Ben 10: Alien Force Launcher",
                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                                CW_USEDEFAULT, CW_USEDEFAULT, 475, 235,
+                                CW_USEDEFAULT, CW_USEDEFAULT, 475, 265,
                                 nullptr, nullptr, hInst, nullptr);
     ShowWindow(hwnd, nCmdShow);
 

@@ -24,6 +24,7 @@ outputs/aurora-probe/
 !outputs/aurora-probe/
 !outputs/aurora-probe/*.exe
 !outputs/aurora-probe/*.dll
+!work/nodtool.exe
 work/ben10-aurora-cache/
 work/ben10-aurora-build*/
 work/ben10-native-build*/
