@@ -1,0 +1,198 @@
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shlobj.h>
+#include <commctrl.h>
+#include <filesystem>
+#include <string>
+
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "comctl32.lib")
+
+namespace {
+constexpr int kIdBackendCombo = 101;
+constexpr int kIdAudioCheck = 102;
+constexpr int kIdBrowseDisc = 103;
+constexpr int kIdPlayBtn = 104;
+constexpr int kIdStatusText = 105;
+constexpr int kIdDiscPathText = 106;
+
+HWND hBackendCombo = nullptr;
+HWND hAudioCheck = nullptr;
+HWND hStatusText = nullptr;
+HWND hDiscPathText = nullptr;
+HWND hPlayBtn = nullptr;
+
+std::filesystem::path exeDir;
+std::filesystem::path discDir;
+
+std::filesystem::path GetExeDir() {
+    wchar_t buf[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    return std::filesystem::path(buf).parent_path();
+}
+
+bool IsValidDiscDir(const std::filesystem::path& p) {
+    return std::filesystem::exists(p / L"sys" / L"main.dol") ||
+           std::filesystem::exists(p / L"DATA" / L"sys" / L"main.dol");
+}
+
+void UpdateDiscStatus() {
+    if (IsValidDiscDir(discDir)) {
+        SetWindowTextW(hStatusText, L"Status Disc: SIAP (RWTEG9 ditemukan)");
+        EnableWindow(hPlayBtn, TRUE);
+    } else {
+        SetWindowTextW(hStatusText, L"Status Disc: BELUM ADA - Ekstrak ISO RWTEG9 lalu pilih folder");
+        EnableWindow(hPlayBtn, FALSE);
+    }
+    SetWindowTextW(hDiscPathText, discDir.c_str());
+}
+
+void BrowseForDiscFolder(HWND owner) {
+    IFileOpenDialog* dlg = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg)))) {
+        DWORD opts = 0;
+        dlg->GetOptions(&opts);
+        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST);
+        dlg->SetTitle(L"Pilih Folder Hasil Ekstrak Disc Ben 10 (RWTEG9)");
+        if (SUCCEEDED(dlg->Show(owner))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item))) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                    discDir = path;
+                    CoTaskMemFree(path);
+                    UpdateDiscStatus();
+                }
+                item->Release();
+            }
+        }
+        dlg->Release();
+    }
+}
+
+void LaunchGame(HWND owner) {
+    const auto bootExe = exeDir / L"ben10-boot.exe";
+    const auto auroraDll = exeDir / L"aurora-probe" / L"ben10-aurora.dll";
+    const auto cacheDir = exeDir.parent_path() / L"work" / L"ben10-aurora-cache";
+
+    if (!std::filesystem::exists(bootExe)) {
+        MessageBoxW(owner, L"ben10-boot.exe tidak ditemukan di folder outputs.", L"Error", MB_ICONERROR);
+        return;
+    }
+
+    int sel = static_cast<int>(SendMessageW(hBackendCombo, CB_GETCURSEL, 0, 0));
+    const wchar_t* backend = (sel == 1) ? L"D3D12" : (sel == 2) ? L"D3D11" : L"VULKAN";
+    bool audioOn = (SendMessageW(hAudioCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+    SetEnvironmentVariableW(L"BEN10_BACKEND", backend);
+    SetEnvironmentVariableW(L"BEN10_AUDIO", audioOn ? L"1" : L"0");
+
+    std::wstring cmd = L"\"" + bootExe.wstring() + L"\" --run-gx \"" +
+                       auroraDll.wstring() + L"\" \"" + cacheDir.wstring() +
+                       L"\" --disc-dir \"" + discDir.wstring() + L"\"";
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, exeDir.c_str(), &si, &pi)) {
+        MessageBoxW(owner, L"Gagal menjalankan ben10-boot.exe.", L"Error", MB_ICONERROR);
+        return;
+    }
+
+    EnableWindow(hPlayBtn, FALSE);
+    SetWindowTextW(hPlayBtn, L"Game Sedang Berjalan...");
+    ShowWindow(owner, SW_MINIMIZE);
+
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+
+    ShowWindow(owner, SW_RESTORE);
+    SetWindowTextW(hPlayBtn, L"Play Game");
+    UpdateDiscStatus();
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        HFONT hFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+        auto makeCtrl = [&](const wchar_t* cls, const wchar_t* text, DWORD style,
+                            int x, int y, int w, int h, int id) -> HWND {
+            HWND ctrl = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
+                                        x, y, w, h, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                                        nullptr, nullptr);
+            SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+            return ctrl;
+        };
+
+        makeCtrl(L"STATIC", L"Ben 10: Alien Force (Wii RWTEG9) - PC Recompile", SS_LEFT, 20, 16, 420, 20, 0);
+        hStatusText = makeCtrl(L"STATIC", L"", SS_LEFT, 20, 44, 420, 20, kIdStatusText);
+        hDiscPathText = makeCtrl(L"EDIT", L"", ES_READONLY | ES_AUTOHSCROLL | WS_BORDER, 20, 68, 320, 24, kIdDiscPathText);
+        makeCtrl(L"BUTTON", L"Pilih Disc...", BS_PUSHBUTTON, 350, 68, 90, 24, kIdBrowseDisc);
+
+        makeCtrl(L"STATIC", L"Backend Grafis:", SS_LEFT, 20, 108, 100, 20, 0);
+        hBackendCombo = makeCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 125, 105, 150, 100, kIdBackendCombo);
+        SendMessageW(hBackendCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Vulkan (Default)"));
+        SendMessageW(hBackendCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Direct3D 12 (D3D12)"));
+        SendMessageW(hBackendCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Direct3D 11 (D3D11)"));
+        SendMessageW(hBackendCombo, CB_SETCURSEL, 0, 0);
+
+        hAudioCheck = makeCtrl(L"BUTTON", L"Aktifkan Audio", BS_AUTOCHECKBOX, 295, 107, 140, 20, kIdAudioCheck);
+        SendMessageW(hAudioCheck, BM_SETCHECK, BST_CHECKED, 0);
+
+        hPlayBtn = makeCtrl(L"BUTTON", L"Play Game", BS_DEFPUSHBUTTON, 20, 148, 420, 36, kIdPlayBtn);
+        UpdateDiscStatus();
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == kIdBrowseDisc) BrowseForDiscFolder(hwnd);
+        if (LOWORD(wp) == kIdPlayBtn) LaunchGame(hwnd);
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+}
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    InitCommonControls();
+
+    exeDir = GetExeDir();
+    discDir = exeDir.parent_path() / L"work" / L"ben10-disc";
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"Ben10LauncherWnd";
+    RegisterClassExW(&wc);
+
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Ben 10: Alien Force Launcher",
+                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                                CW_USEDEFAULT, CW_USEDEFAULT, 475, 235,
+                                nullptr, nullptr, hInst, nullptr);
+    ShowWindow(hwnd, nCmdShow);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    CoUninitialize();
+    return 0;
+}
