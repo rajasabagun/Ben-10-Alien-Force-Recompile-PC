@@ -480,6 +480,25 @@ void WaitUntilRetraceDeadline(AudioClock::time_point deadline) {
 
 void Ben10WaitForViAudio(CpuContext* cpu, uint32_t stack) {
     using namespace std::chrono;
+    static const bool unlockFps = [] {
+        wchar_t buf[8]{};
+        return GetEnvironmentVariableW(L"BEN10_UNLOCK_FPS", buf, 8) > 0 && buf[0] == L'1';
+    }();
+    static uint64_t retraceCount = 0;
+    if ((++retraceCount % 120) == 0) {
+        static auto reportAt = AudioClock::now();
+        const auto now = AudioClock::now();
+        std::fprintf(stderr, "VI retrace rate: %.1f Hz (unlock=%s).\n",
+                     120000.0 / std::max<int64_t>(1, duration_cast<milliseconds>(now - reportAt).count()),
+                     unlockFps ? "on" : "off");
+        reportAt = now;
+    }
+    if (unlockFps) {
+        // VI pacing is part of the guest simulation clock. Skipping it makes the
+        // game run faster instead of producing valid extra frames. Keep a 60 Hz
+        // simulation cadence until emulation has a decoupled fixed-step clock.
+        if (AudioClockEnabled()) Ben10ServiceAudioDma(cpu, stack, "video retrace paced");
+    }
     constexpr auto field = duration_cast<AudioClock::duration>(duration<int, std::ratio<1, 60>>{1});
     static auto lastRetrace = AudioClock::now();
     const auto end = lastRetrace + field;

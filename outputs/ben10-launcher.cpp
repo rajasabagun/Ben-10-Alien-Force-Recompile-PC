@@ -22,11 +22,17 @@ namespace {
 constexpr int kIdBackendCombo = 101;
 constexpr int kIdAudioCheck = 102;
 constexpr int kIdBrowseDisc = 103;
-constexpr int kIdExtractDisc = 107;
+constexpr int kIdExtractDisc = 111;
 constexpr int kIdPlayBtn = 104;
 constexpr int kIdStatusText = 105;
 constexpr int kIdDiscPathText = 106;
 constexpr int kIdProgress = 107;
+constexpr int kIdResolutionCombo = 108;
+constexpr int kIdUnlockFps = 109;
+constexpr int kIdVsync = 110;
+constexpr int kIdBorderless = 112;
+constexpr int kIdWidescreen = 113;
+constexpr int kIdUpscale = 114;
 constexpr UINT kMsgGameExited = WM_APP + 1;
 
 HWND hBackendCombo = nullptr;
@@ -35,6 +41,12 @@ HWND hStatusText = nullptr;
 HWND hDiscPathText = nullptr;
 HWND hPlayBtn = nullptr;
 HWND hProgress = nullptr;
+HWND hResolutionCombo = nullptr;
+HWND hUnlockFps = nullptr;
+HWND hVsync = nullptr;
+HWND hBorderless = nullptr;
+HWND hWidescreen = nullptr;
+HWND hUpscale = nullptr;
 
 std::filesystem::path exeDir;
 std::filesystem::path discDir;
@@ -129,18 +141,36 @@ void LaunchGame(HWND owner) {
     const auto bootExe = exeDir / L"ben10-boot.exe";
     const auto auroraDll = exeDir / L"aurora-probe" / L"ben10-aurora.dll";
     const auto cacheDir = exeDir.parent_path() / L"work" / L"ben10-aurora-cache";
+    const auto coefFile = exeDir / L"dsp_coef.bin";
 
     if (!std::filesystem::exists(bootExe)) {
         MessageBoxW(owner, L"ben10-boot.exe tidak ditemukan di folder outputs.", L"Error", MB_ICONERROR);
+        return;
+    }
+    if (!std::filesystem::exists(coefFile)) {
+        MessageBoxW(owner, L"dsp_coef.bin is missing. Reinstall the complete release package.", L"Runtime file missing", MB_ICONERROR);
         return;
     }
 
     int sel = static_cast<int>(SendMessageW(hBackendCombo, CB_GETCURSEL, 0, 0));
     const wchar_t* backend = (sel == 1) ? L"D3D12" : (sel == 2) ? L"D3D11" : L"VULKAN";
     bool audioOn = (SendMessageW(hAudioCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    const int resolutionSel = static_cast<int>(SendMessageW(hResolutionCombo, CB_GETCURSEL, 0, 0));
+    const wchar_t* width = resolutionSel == 1 ? L"1280" : resolutionSel == 2 ? L"1920" : resolutionSel == 3 ? L"2560" : L"640";
+    const wchar_t* height = resolutionSel == 1 ? L"720" : resolutionSel == 2 ? L"1080" : resolutionSel == 3 ? L"1440" : L"480";
 
     SetEnvironmentVariableW(L"BEN10_BACKEND", backend);
     SetEnvironmentVariableW(L"BEN10_AUDIO", audioOn ? L"1" : L"0");
+    SetEnvironmentVariableW(L"BEN10_WIDTH", width);
+    SetEnvironmentVariableW(L"BEN10_HEIGHT", height);
+    SetEnvironmentVariableW(L"BEN10_UNLOCK_FPS", SendMessageW(hUnlockFps, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0");
+    SetEnvironmentVariableW(L"BEN10_VSYNC", SendMessageW(hVsync, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0");
+    SetEnvironmentVariableW(L"BEN10_BORDERLESS", SendMessageW(hBorderless, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0");
+    SetEnvironmentVariableW(L"BEN10_WIDESCREEN", SendMessageW(hWidescreen, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0");
+    const int upscaleSel = static_cast<int>(SendMessageW(hUpscale, CB_GETCURSEL, 0, 0));
+    const float upscale = upscaleSel == 1 ? 1.5f : upscaleSel == 2 ? 2.f : 1.f;
+    wchar_t upscaleValue[16]{}; swprintf_s(upscaleValue, L"%.1f", upscale);
+    SetEnvironmentVariableW(L"BEN10_RENDER_SCALE", upscaleValue);
 
     std::wstring cmd = L"\"" + bootExe.wstring() + L"\" --run-gx \"" +
                        auroraDll.wstring() + L"\" \"" + cacheDir.wstring() +
@@ -189,17 +219,34 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         makeCtrl(L"BUTTON", L"Choose Folder", BS_PUSHBUTTON, 350, 68, 90, 24, kIdBrowseDisc);
         makeCtrl(L"BUTTON", L"Extract ISO/RVZ...", BS_PUSHBUTTON, 20, 96, 150, 24, kIdExtractDisc);
 
-        makeCtrl(L"STATIC", L"Graphics backend:", SS_LEFT, 20, 132, 100, 20, 0);
-        hBackendCombo = makeCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 125, 129, 150, 100, kIdBackendCombo);
+        makeCtrl(L"STATIC", L"Backend:", SS_LEFT, 20, 132, 60, 20, 0);
+        hBackendCombo = makeCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 80, 129, 170, 100, kIdBackendCombo);
         SendMessageW(hBackendCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Vulkan (Default)"));
         SendMessageW(hBackendCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Direct3D 12 (D3D12)"));
         SendMessageW(hBackendCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Direct3D 11 (D3D11)"));
         SendMessageW(hBackendCombo, CB_SETCURSEL, 0, 0);
 
-        hAudioCheck = makeCtrl(L"BUTTON", L"Enable audio", BS_AUTOCHECKBOX, 295, 131, 140, 20, kIdAudioCheck);
+        hAudioCheck = makeCtrl(L"BUTTON", L"Audio", BS_AUTOCHECKBOX, 260, 131, 70, 20, kIdAudioCheck);
         SendMessageW(hAudioCheck, BM_SETCHECK, BST_CHECKED, 0);
 
-        hPlayBtn = makeCtrl(L"BUTTON", L"Play Game", BS_DEFPUSHBUTTON, 20, 172, 420, 36, kIdPlayBtn);
+        makeCtrl(L"STATIC", L"Resolution:", SS_LEFT, 20, 164, 75, 20, 0);
+        hResolutionCombo = makeCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 100, 161, 150, 120, kIdResolutionCombo);
+        for (const wchar_t* item : {L"640 x 480", L"1280 x 720", L"1920 x 1080", L"2560 x 1440"})
+            SendMessageW(hResolutionCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
+        SendMessageW(hResolutionCombo, CB_SETCURSEL, 0, 0);
+        hUnlockFps = makeCtrl(L"BUTTON", L"Unlock FPS", BS_AUTOCHECKBOX, 260, 164, 100, 20, kIdUnlockFps);
+        hVsync = makeCtrl(L"BUTTON", L"VSync", BS_AUTOCHECKBOX, 365, 164, 70, 20, kIdVsync);
+        SendMessageW(hVsync, BM_SETCHECK, BST_UNCHECKED, 0);
+
+        hBorderless = makeCtrl(L"BUTTON", L"Borderless", BS_AUTOCHECKBOX, 20, 190, 100, 20, kIdBorderless);
+        hWidescreen = makeCtrl(L"BUTTON", L"16:9", BS_AUTOCHECKBOX, 130, 190, 70, 20, kIdWidescreen);
+        makeCtrl(L"STATIC", L"Upscale:", SS_LEFT, 215, 190, 65, 20, 0);
+        hUpscale = makeCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 280, 187, 150, 90, kIdUpscale);
+        for (const wchar_t* item : {L"Native", L"1.5x", L"2x"}) SendMessageW(hUpscale, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
+        SendMessageW(hUpscale, CB_SETCURSEL, 0, 0);
+        hPlayBtn = makeCtrl(L"BUTTON", L"Play Game", BS_DEFPUSHBUTTON, 20, 220, 420, 36, kIdPlayBtn);
+        hProgress = makeCtrl(PROGRESS_CLASSW, L"", PBS_MARQUEE, 20, 260, 420, 12, kIdProgress);
+        ShowWindow(hProgress, SW_HIDE);
         UpdateDiscStatus();
         return 0;
     }
@@ -234,7 +281,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
 
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Ben 10: Alien Force Launcher",
                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                                CW_USEDEFAULT, CW_USEDEFAULT, 475, 265,
+                                CW_USEDEFAULT, CW_USEDEFAULT, 475, 320,
                                 nullptr, nullptr, hInst, nullptr);
     ShowWindow(hwnd, nCmdShow);
 

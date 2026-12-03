@@ -5,6 +5,7 @@
 #include <dolphin/gx/GXTexture.h>
 #include <dolphin/gx/GXFrameBuffer.h>
 #include <dolphin/gx/GXGeometry.h>
+#include <dolphin/vi.h>
 #include <algorithm>
 #include <bit>
 #include <dolphin/gx/GXCommandList.h>
@@ -121,9 +122,31 @@ extern "C" __declspec(dllexport) bool Ben10AuroraInitV2(const char* cache, bool 
         }
         return BACKEND_VULKAN;
     }();
-    config.windowWidth = 640;
-    config.windowHeight = 480;
+    config.windowWidth = [] {
+        wchar_t buf[16]{};
+        if (GetEnvironmentVariableW(L"BEN10_WIDTH", buf, 16) > 0) {
+            int w = _wtoi(buf);
+            if (w >= 320 && w <= 7680) return static_cast<uint32_t>(w);
+        }
+        return 640u;
+    }();
+    config.windowHeight = [] {
+        wchar_t buf[16]{};
+        if (GetEnvironmentVariableW(L"BEN10_HEIGHT", buf, 16) > 0) {
+            int h = _wtoi(buf);
+            if (h >= 240 && h <= 4320) return static_cast<uint32_t>(h);
+        }
+        return 480u;
+    }();
     config.msaa = 1;
+    config.vsync = [] {
+        wchar_t buf[8]{};
+        return GetEnvironmentVariableW(L"BEN10_VSYNC", buf, 8) == 0 || buf[0] != L'0';
+    }();
+    config.startFullscreen = [] {
+        wchar_t buf[8]{};
+        return GetEnvironmentVariableW(L"BEN10_BORDERLESS", buf, 8) > 0 && buf[0] == L'1';
+    }();
     config.startHidden = !visible;
     keyboardEnabled = visible;
     inspectCopies = GetEnvironmentVariableW(L"BEN10_GX_READBACK", nullptr, 0) != 0;
@@ -133,6 +156,17 @@ extern "C" __declspec(dllexport) bool Ben10AuroraInitV2(const char* cache, bool 
         std::fprintf(stderr, "Aurora initialization failed: %s\n",
                      info.initializationError ? info.initializationError : "unknown error");
         return false;
+    }
+    wchar_t widescreen[8]{};
+    AuroraSetViewportPolicy(GetEnvironmentVariableW(L"BEN10_WIDESCREEN", widescreen, 8) > 0 && widescreen[0] == L'1'
+                               ? AURORA_VIEWPORT_16_9 : AURORA_VIEWPORT_FIT);
+    wchar_t borderless[8]{};
+    aurora_set_display_mode(GetEnvironmentVariableW(L"BEN10_BORDERLESS", borderless, 8) > 0 && borderless[0] == L'1'
+                                ? AURORA_DISPLAY_MODE_BORDERLESS : AURORA_DISPLAY_MODE_WINDOWED);
+    wchar_t renderScale[16]{};
+    if (GetEnvironmentVariableW(L"BEN10_RENDER_SCALE", renderScale, 16) > 0) {
+        const float scale = static_cast<float>(_wtof(renderScale));
+        if (scale >= 1.f && scale <= 2.f) VISetFrameBufferScale(scale);
     }
     std::fprintf(stderr, "Live Aurora graphics backend: %d.\n", int(info.backend));
     return true;

@@ -8,8 +8,10 @@
 #include "ben10-gx-check.h"
 
 #include <windows.h>
+#include <xinput.h>
 
 #include <cstdio>
+#include <cstring>
 #include <charconv>
 #include <cstdlib>
 #include <exception>
@@ -94,8 +96,56 @@ bool keyboardRemote = false;
 void (*readRemoteButtons)(uint32_t*) = nullptr;
 }
 
+namespace {
+bool PollXInput(uint32_t chan, uint32_t& outBtns, uint32_t& outStickX, uint32_t& outStickY) {
+    if (chan > 1) return false;
+    using FnXInputGetState = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
+    static FnXInputGetState fnGetState = []() -> FnXInputGetState {
+        HMODULE mod = LoadLibraryW(L"xinput1_4.dll");
+        if (!mod) mod = LoadLibraryW(L"xinput9_1_0.dll");
+        return mod ? reinterpret_cast<FnXInputGetState>(GetProcAddress(mod, "XInputGetState")) : nullptr;
+    }();
+    if (!fnGetState) return false;
+    XINPUT_STATE xs{};
+    if (fnGetState(chan, &xs) != ERROR_SUCCESS) return false;
+    const WORD b = xs.Gamepad.wButtons;
+    uint32_t wpad = 0;
+    if (b & XINPUT_GAMEPAD_DPAD_LEFT) wpad |= 0x0001;
+    if (b & XINPUT_GAMEPAD_DPAD_RIGHT) wpad |= 0x0002;
+    if (b & XINPUT_GAMEPAD_DPAD_DOWN) wpad |= 0x0004;
+    if (b & XINPUT_GAMEPAD_DPAD_UP) wpad |= 0x0008;
+    if (b & XINPUT_GAMEPAD_START) wpad |= 0x0010;      // Plus
+    if (b & XINPUT_GAMEPAD_BACK) wpad |= 0x1000;       // Minus
+    if (b & XINPUT_GAMEPAD_A) wpad |= 0x0800;          // A
+    if (b & XINPUT_GAMEPAD_B) wpad |= 0x0400;          // B
+    if (b & XINPUT_GAMEPAD_X) wpad |= 0x0200;          // 1
+    if (b & XINPUT_GAMEPAD_Y) wpad |= 0x0100;          // 2
+    if (b & XINPUT_GAMEPAD_LEFT_SHOULDER) wpad |= 0x2000; // Nunchuk Z
+    if (b & XINPUT_GAMEPAD_RIGHT_SHOULDER) wpad |= 0x4000; // Nunchuk C
+    outBtns = wpad;
+
+    auto normAxis = [](SHORT v) -> uint32_t {
+        if (v > -7849 && v < 7849) return 0;
+        float f = static_cast<float>(v) / 32767.0f;
+        if (f > 1.0f) f = 1.0f;
+        if (f < -1.0f) f = -1.0f;
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, 4);
+        return bits;
+    };
+    outStickX = normAxis(xs.Gamepad.sThumbLX);
+    outStickY = normAxis(xs.Gamepad.sThumbLY);
+    return true;
+}
+}
+
 bool Ben10ProbeKeyboardRemote(CpuContext* cpu) {
-    if (!keyboardRemote || cpu->gpr[3] != 0) return false;
+    const uint32_t chan = cpu->gpr[3];
+    if (!keyboardRemote || chan > 1) return false;
+    if (chan == 1) {
+        uint32_t b = 0, sx = 0, sy = 0;
+        if (!PollXInput(1, b, sx, sy)) return false;
+    }
     const uint32_t type = cpu->gpr[4];
     if (type && Memory::Contains(type, 4)) Memory::Write32(type, 1); // WPAD_DEV_FREESTYLE
     cpu->gpr[3] = 0;
@@ -103,32 +153,39 @@ bool Ben10ProbeKeyboardRemote(CpuContext* cpu) {
 }
 
 bool Ben10GetKeyboardRemoteInfo(CpuContext* cpu) {
-    if (!keyboardRemote || cpu->gpr[3] != 0) return false;
+    const uint32_t chan = cpu->gpr[3];
+    if (!keyboardRemote || chan > 1) return false;
+    if (chan == 1) {
+        uint32_t b = 0, sx = 0, sy = 0;
+        if (!PollXInput(1, b, sx, sy)) return false;
+    }
     const auto out = cpu->gpr[4];
     cpu->gpr[3] = static_cast<uint32_t>(-4);
     if (!out || !Memory::Contains(out, 24)) return true;
     for (unsigned offset = 0; offset < 24; offset += 4) Memory::Write32(out + offset, 0);
     Memory::Write32(out + 8, 1); // Nunchuk attached.
     Memory::Write8(out + 20, 4); // Full battery.
-    Memory::Write8(out + 21, 1); // First controller LED.
+    Memory::Write8(out + 21, static_cast<uint8_t>(1u << chan)); // Controller LED.
     cpu->gpr[3] = 0;
     return true;
 }
 
 bool Ben10ReadKeyboardRemote(CpuContext* cpu) {
-    if (!keyboardRemote || cpu->gpr[3] != 0) return false;
+    const uint32_t chan = cpu->gpr[3];
+    if (!keyboardRemote || chan > 1) return false;
     constexpr unsigned statusSize = 132;
     const uint32_t out = cpu->gpr[4];
+    uint32_t xBtns = 0, xStickX = 0, xStickY = 0;
+    bool hasPad = PollXInput(chan, xBtns, xStickX, xStickY);
+    if (chan == 1 && !hasPad) return false;
+
     cpu->gpr[3] = 0;
     if (!cpu->gpr[5] || !out || !Memory::Contains(out, statusSize)) return true;
-    static bool reportedSample = false;
-    if (!reportedSample) {
-        std::fprintf(stderr, "Game polled the keyboard-backed Wii Remote.\n");
-        reportedSample = true;
-    }
 
     uint32_t buttons[3]{};
-    readRemoteButtons(buttons);
+    if (chan == 0) readRemoteButtons(buttons);
+    buttons[0] |= xBtns;
+
     for (unsigned offset = 0; offset < statusSize; offset += 4) Memory::Write32(out + offset, 0);
     Memory::Write32(out, buttons[0] & 0xffff);
     Memory::Write32(out + 4, buttons[1] & 0xffff);
@@ -141,11 +198,10 @@ bool Ben10ReadKeyboardRemote(CpuContext* cpu) {
         if (!!(buttons[0] & positive) == !!(buttons[0] & negative)) return 0;
         return (buttons[0] & positive) ? 0x3f800000 : 0xbf800000;
     };
-    Memory::Write32(out + 96, axis(0x20000, 0x10000));
-    Memory::Write32(out + 100, axis(0x80000, 0x40000));
+    Memory::Write32(out + 96, xStickX ? xStickX : axis(0x20000, 0x10000));
+    Memory::Write32(out + 100, xStickY ? xStickY : axis(0x80000, 0x40000));
     Memory::Write32(out + 112, 0x3f800000); // Nunchuk Z acceleration.
     Memory::Write32(out + 116, 0x3f800000); // Nunchuk acceleration magnitude.
-    if (buttons[1]) std::fprintf(stderr, "Keyboard Wii Remote pressed 0x%04x.\n", buttons[1]);
     cpu->gpr[3] = 1;
     return true;
 }

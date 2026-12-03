@@ -10,6 +10,10 @@ This project is a Windows preview of the US Wii release (RWTEG9) using a static 
 4. Click **Extract ISO/RVZ...** and select your legally owned Ben 10: Alien Force Wii image (`.iso`, `.wbfs`, or `.rvz`). The launcher uses `work/nodtool.exe` to extract it to `work/ben10-disc`.
 5. Choose Vulkan and click **Play Game**.
 
+The launcher also lets you choose output resolution, audio, VSync, the 60 Hz field wait, borderless fullscreen, 16:9 presentation, and 1.5x/2x render scale. Higher render scales increase GPU load. Unlocking the field wait can affect timing; it does not guarantee a higher game frame rate.
+
+Player 1 keyboard controls are arrow keys, Space, Enter, Backspace, 1/2, and Z/C for Nunchuk actions. XInput gamepads on channels 0 and 1 are read automatically. Button remapping and gameplay cheats are not currently provided.
+
 The image must be the US RWTEG9 release. Extraction can take several minutes and needs free disk space. The original ISO/RVZ is never uploaded by this project.
 
 ## Manual launch
