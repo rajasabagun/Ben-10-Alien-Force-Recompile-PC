@@ -504,6 +504,22 @@ void Ben10CheckLoaderWaitReturn(uint32_t stack, uint32_t sda, uint32_t loader) {
     loaderWaitFrames.pop_back();
 }
 void Ben10DeliverViRetrace(CpuContext* cpu, uint32_t stack) {
+    static auto statsStart = std::chrono::steady_clock::now();
+    static unsigned statsRetraces = 0;
+    ++statsRetraces;
+    if (std::chrono::steady_clock::now() - statsStart >= std::chrono::seconds(2)) {
+        static unsigned previousCopies = 0;
+        static size_t previousStatsDraws = 0;
+        const auto now = std::chrono::steady_clock::now();
+        const double seconds = std::chrono::duration<double>(now - statsStart).count();
+        std::fprintf(stderr, "Runtime rate: VI %.1f Hz, GX copies %.1f/s, draws %.1f/s.\n",
+                     statsRetraces / seconds, (liveDisplayCopies - previousCopies) / seconds,
+                     double(submittedDraws - previousStatsDraws) / seconds);
+        previousCopies = liveDisplayCopies;
+        previousStatsDraws = submittedDraws;
+        statsRetraces = 0;
+        statsStart = now;
+    }
     // Sample the translated caller chain once the startup draw loop goes quiet.
     static size_t previousDraws = 0;
     static unsigned lastDrawCopy = 0;
