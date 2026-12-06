@@ -513,6 +513,7 @@ void LoadSettingsIniDefaults() {
     applyKey(L"UnlockFPS", L"BEN10_UNLOCK_FPS");
     applyKey(L"Widescreen", L"BEN10_WIDESCREEN");
     applyKey(L"Borderless", L"BEN10_BORDERLESS");
+    applyKey(L"RenderScale", L"BEN10_RENDER_SCALE");
     applyKey(L"Audio", L"BEN10_AUDIO");
 }
 }

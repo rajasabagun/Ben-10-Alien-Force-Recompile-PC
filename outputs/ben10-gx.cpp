@@ -35,6 +35,7 @@ std::array<uint16_t, 6> peRegisters{};
 std::array<uint16_t, 0x76 / 2> viRegisters{};
 std::array<uint32_t, 3> piFifo{};
 std::array<uint8_t, 5 + 16 * 4> packet{};
+std::vector<uint8_t> fifoBatch;
 std::vector<uint8_t> drawPacket;
 size_t drawLength = 0;
 unsigned drawStride = 0;
@@ -83,9 +84,34 @@ bool SubmitToAurora(const uint8_t* data, size_t size, bool present) {
     return result == 1;
 }
 
+void FlushFifoBatch() {
+    if (!fifoBatch.empty() && submitToAurora) {
+        if (!SubmitToAurora(fifoBatch.data(), fifoBatch.size(), false)) {
+            throw std::runtime_error("Aurora could not submit batched GX state packets.");
+        }
+        fifoBatch.clear();
+    }
+}
+
+void QueuePacket() {
+    if (submitToAurora) {
+        if (fifoBatch.capacity() < 65536) fifoBatch.reserve(65536);
+        fifoBatch.insert(fifoBatch.end(), packet.data(), packet.data() + packetSize);
+        if (fifoBatch.size() >= 49152) FlushFifoBatch();
+    }
+}
+
 void SubmitPacket(bool present = false) {
-    if (submitToAurora && !SubmitToAurora(packet.data(), packetSize, present)) {
-        throw std::runtime_error("Aurora could not submit the live GX packet.");
+    if (!present) {
+        QueuePacket();
+        return;
+    }
+    if (submitToAurora) {
+        if (fifoBatch.capacity() < 65536) fifoBatch.reserve(65536);
+        fifoBatch.insert(fifoBatch.end(), packet.data(), packet.data() + packetSize);
+        const bool ok = SubmitToAurora(fifoBatch.data(), fifoBatch.size(), true);
+        fifoBatch.clear();
+        if (!ok) throw std::runtime_error("Aurora could not submit the live GX display copy packet.");
     }
 }
 
@@ -111,14 +137,14 @@ void AcceptByte(uint8_t byte) {
             drawPacket.reserve(drawLength);
         }
         if (drawPacket.size() == drawLength) {
+            FlushFifoBatch();
             const int bound = bindDrawArrays ? bindDrawArrays(drawPacket.data(), drawStride, arrayBases.data(), arrayAvailable.data()) : 0;
             if (bound < 0) StopAtGxWork(drawPacket.front(), "indexed draw references an unavailable vertex array");
             if (!SubmitToAurora(drawPacket.data(), drawPacket.size(), false)) {
                 throw std::runtime_error("Aurora could not consume the GX draw packet.");
             }
-            if (bound > 0) {
-                if (!SubmitToAurora(nullptr, 0, false)) throw std::runtime_error("Could not drain indexed GX draw.");
-                if (++indexedDraws == 1) std::fprintf(stderr, "Completed first indexed GX draw with %d bound arrays.\n", bound);
+            if (bound > 0 && ++indexedDraws == 1) {
+                std::fprintf(stderr, "Completed first indexed GX draw with %d bound arrays.\n", bound);
             }
             if (++submittedDraws == 1) {
                 std::fprintf(stderr, "Submitted first live GX draw: opcode=0x%02x stride=%u payload=%zu bytes.\n",
@@ -130,6 +156,7 @@ void AcceptByte(uint8_t byte) {
     }
     if (packetSize == 0) {
         if (vertexSize && submitToAurora && byte >= 0x80 && byte < 0xc0 && (byte & 0xf8) != 0x88) {
+            FlushFifoBatch();
             drawStride = vertexSize(byte & 7);
             if (drawStride == 0) StopAtGxWork(byte, "indexed or empty vertex layout");
             for (unsigned id = 0; bindTexture && id < textureDirty.size(); ++id) {
@@ -151,8 +178,9 @@ void AcceptByte(uint8_t byte) {
         case 0x00: // Padding / NOP.
             return;
         case 0x48: // Invalidate the vertex cache.
-            if (submitToAurora && !SubmitToAurora(&byte, 1, false)) {
-                throw std::runtime_error("Aurora could not invalidate the vertex cache.");
+            if (submitToAurora) {
+                if (fifoBatch.capacity() < 65536) fifoBatch.reserve(65536);
+                fifoBatch.push_back(byte);
             }
             RecordPacket(&byte, 1);
             ++statePackets;
@@ -228,12 +256,33 @@ void AcceptByte(uint8_t byte) {
         switch (packet[1]) {
         case 0x45: // Draw done after the initialization packets.
             SubmitPacket();
+            FlushFifoBatch();
             if (submitToAurora && !SubmitToAurora(nullptr, 0, false)) {
                 throw std::runtime_error("Aurora could not drain the GX FIFO for draw-done.");
             }
             idleDrawDone = true;
             packetSize = 0;
             return;
+        case 0x64: // TLUT base address in guest RAM (shifted right by 5).
+            tlutAddress = (raw & 0x1fffff) << 5;
+            SubmitPacket();
+            packetSize = 0;
+            return;
+        case 0x65: { // Trigger TLUT load from guest RAM.
+            const unsigned idx = raw & 0x3ff;
+            const unsigned entries = ((raw >> 10) & 0x3ff) + 1;
+            constexpr uint32_t mem2End = Memory::kMem2PhysicalBase + 0x04000000;
+            const size_t available = tlutAddress < Memory::kMem1Size ? Memory::kMem1Size - tlutAddress :
+                tlutAddress >= Memory::kMem2PhysicalBase && tlutAddress < mem2End ? mem2End - tlutAddress : 0;
+            const size_t byteLength = entries * 2;
+            FlushFifoBatch();
+            if (loadTlutToAurora && available >= byteLength && tlutAddress) {
+                loadTlutToAurora(idx, Memory::GetPointer(tlutAddress, available), 1 /* RGB5A3 */, entries);
+            }
+            SubmitPacket();
+            packetSize = 0;
+            return;
+        }
         case 0x47: // Draw sync.
         case 0x48: // Draw sync with interrupt.
         case 0x52: // Aurora resolves display copies to its host texture.
@@ -262,6 +311,7 @@ void AcceptByte(uint8_t byte) {
                 constexpr uint32_t mem2End = Memory::kMem2PhysicalBase + 0x04000000;
                 const size_t available = copyDestination < Memory::kMem1Size ? Memory::kMem1Size - copyDestination :
                     copyDestination >= Memory::kMem2PhysicalBase && copyDestination < mem2End ? mem2End - copyDestination : 0;
+                FlushFifoBatch();
                 if (available && prepareTextureCopy(Memory::GetPointer(copyDestination, available), available,
                                                     copySource.data(), copyTarget.data())) {
                     SubmitPacket();
@@ -274,32 +324,6 @@ void AcceptByte(uint8_t byte) {
                 std::fprintf(stderr, "Unsupported GX texture copy: destination=%08x %ux%u format=%x.\n",
                              copyDestination, copyTarget[0], copyTarget[1], copyTarget[2]);
             }
-            if (reg == 0x64) {
-                // Register 0x64 contains the TLUT base address in guest RAM (shifted right by 5)
-                tlutAddress = (raw & 0x1fffff) << 5;
-                SubmitPacket();
-                packetSize = 0;
-                return;
-            }
-            if (reg == 0x65) {
-                // Register 0x65 triggers the TLUT load
-                // bits 0-9: TLUT index, bits 10-19: (entries - 1)
-                const unsigned idx = raw & 0x3ff;
-                const unsigned entries = ((raw >> 10) & 0x3ff) + 1;
-                constexpr uint32_t mem2End = Memory::kMem2PhysicalBase + 0x04000000;
-                const size_t available = tlutAddress < Memory::kMem1Size ? Memory::kMem1Size - tlutAddress :
-                    tlutAddress >= Memory::kMem2PhysicalBase && tlutAddress < mem2End ? mem2End - tlutAddress : 0;
-                // Standard GX TLUT entries are 16-bit RGB565 / RGB5A3 / IA8
-                const size_t byteLength = entries * 2;
-                if (loadTlutToAurora && available >= byteLength && tlutAddress) {
-                    loadTlutToAurora(idx, Memory::GetPointer(tlutAddress, available), 1 /* RGB5A3 */, entries);
-                }
-                SubmitPacket();
-                packetSize = 0;
-                return;
-            }
-            [[fallthrough]];
-        case 0x64: // Load TLUT from guest memory.
             std::fprintf(stderr, "GX BP register 0x%02x value 0x%02x%02x%02x\n",
                          packet[1], packet[2], packet[3], packet[4]);
             StopAtGxWork(packet[0], "BP command needs rendering or GPU completion");
@@ -379,12 +403,18 @@ void Ben10CompleteIdleGx(CpuContext* cpu, uint32_t stack) {
 }
 
 namespace {
+struct CThreadSlot {
+    void* fiber = nullptr;
+    bool active = false;
+    bool done = false;
+    uint32_t obj = 0;
+    uint32_t runFn = 0;
+    uint32_t completeFn = 0;
+    CpuContext cpu{};
+};
+
 void* mainFiber = nullptr;
-void* loaderFiber = nullptr;
-bool loaderFiberDone = false;
-CpuContext loaderFiberCpu{};
-uint32_t loaderFiberObj = 0;
-uint32_t loaderFiberVtable = 0;
+std::array<CThreadSlot, 8> cthreadSlots{};
 
 void EnsureMainFiber() {
     if (!mainFiber) {
@@ -392,51 +422,105 @@ void EnsureMainFiber() {
     }
 }
 
-void CALLBACK LoaderFiberEntry(void*) {
-    Memory::Write8(loaderFiberObj + 812, 1);
-    InvokeIndirectCpu(0x8015fce4u, &loaderFiberCpu);
-    Memory::Write8(loaderFiberObj + 812, 0);
-    loaderFiberCpu.gpr[3] = loaderFiberObj;
-    InvokeIndirectCpu(Memory::Read32(loaderFiberVtable + 16), &loaderFiberCpu);
-    loaderFiberDone = true;
+bool HasActiveCThreads() {
+    for (const auto& s : cthreadSlots) {
+        if (s.active && !s.done) return true;
+    }
+    return false;
+}
+
+bool IsRunningInCThreadFiber() {
+    if (!mainFiber || !IsThreadAFiber()) return false;
+    void* cur = GetCurrentFiber();
+    return cur != nullptr && cur != mainFiber;
+}
+
+void CALLBACK CThreadFiberEntry(void* param) {
+    auto* slot = static_cast<CThreadSlot*>(param);
+    Memory::Write8(slot->obj + 812, 1);
+    slot->cpu.gpr[3] = slot->obj;
+    InvokeIndirectCpu(slot->runFn, &slot->cpu);
+    Memory::Write8(slot->obj + 812, 0);
+    if (slot->completeFn >= 0x80004000u && slot->completeFn < 0x80500000u) {
+        slot->cpu.gpr[3] = slot->obj;
+        InvokeIndirectCpu(slot->completeFn, &slot->cpu);
+    }
+    slot->done = true;
     SwitchToFiber(mainFiber);
 }
 
 void PumpLoaderFiber() {
-    if (loaderFiber && !loaderFiberDone && GetCurrentFiber() == mainFiber) {
-        SwitchToFiber(loaderFiber);
-    }
-    if (loaderFiber && loaderFiberDone && GetCurrentFiber() == mainFiber) {
-        DeleteFiber(loaderFiber);
-        loaderFiber = nullptr;
-        loaderFiberDone = false;
-        std::fprintf(stderr, "Game startup background loader phase returned.\n");
+    if (!mainFiber || !IsThreadAFiber() || GetCurrentFiber() != mainFiber) return;
+    for (auto& slot : cthreadSlots) {
+        if (slot.active && !slot.done && slot.fiber) {
+            SwitchToFiber(slot.fiber);
+        }
+        if (slot.active && slot.done && slot.fiber) {
+            DeleteFiber(slot.fiber);
+            slot.fiber = nullptr;
+            slot.active = false;
+            slot.done = false;
+        }
     }
 }
 }
 
 bool Ben10RunStartupLoader(CpuContext* cpu) {
     if (!extendedGx) return false;
-    const auto loader = cpu->gpr[3];
-    if (loader > UINT32_MAX - 813 || !Memory::Contains(loader, 813)) return false;
-    const auto vtable = Memory::Read32(loader);
-    if (!Memory::Contains(vtable, 20) || Memory::Read32(vtable + 12) != 0x8015fce4u) return false;
-    if (Memory::Read8(loader + 812) || loaderFiber != nullptr) {
-        throw std::runtime_error("Background loader was started while already running.");
-    }
-    backgroundLoader = loader;
-    std::fprintf(stderr, "Running background loader (fiber): caller=%08x object=%08x thread=%08x.\n",
-                 cpu->lr, loader, Memory::Read32(loader + 4));
+    const auto threadObj = cpu->gpr[3];
+    if (threadObj > UINT32_MAX - 816 || !Memory::Contains(threadObj, 816)) return false;
+    // Every cThread stores its embedded OSThread pointer at +4 pointing to (this + 16).
+    if (Memory::Read32(threadObj + 4) != threadObj + 16) return false;
+    const auto vtable = Memory::Read32(threadObj);
+    if (!Memory::Contains(vtable, 20)) return false;
+    const uint32_t runFn = Memory::Read32(vtable + 12);
+    const uint32_t completeFn = Memory::Read32(vtable + 16);
+    if (runFn < 0x80004000u || runFn >= 0x80500000u) return false;
+
     EnsureMainFiber();
-    loaderFiberCpu = *cpu;
-    loaderFiberObj = loader;
-    loaderFiberVtable = vtable;
-    loaderFiberDone = false;
-    loaderFiber = CreateFiber(0, LoaderFiberEntry, nullptr);
-    if (!loaderFiber) {
-        throw std::runtime_error("Failed to create background loader fiber.");
-    }
     PumpLoaderFiber();
+
+    CThreadSlot* target = nullptr;
+    for (auto& s : cthreadSlots) {
+        if (s.active && s.obj == threadObj) {
+            if (!s.done) return true; // Already running cooperatively.
+            if (s.fiber) DeleteFiber(s.fiber);
+            s = {};
+        }
+        if (!s.active && !target) target = &s;
+    }
+    if (!target) throw std::runtime_error("Exceeded maximum concurrent guest cThread fibers.");
+
+    if (runFn == 0x8015fce4u) backgroundLoader = threadObj;
+    std::fprintf(stderr, "Starting guest cThread fiber: caller=%08x object=%08x run=%08x.\n",
+                 cpu->lr, threadObj, runFn);
+
+    target->obj = threadObj;
+    target->runFn = runFn;
+    target->completeFn = completeFn;
+    target->cpu = *cpu;
+    target->cpu.gpr[3] = threadObj;
+
+    // Give each cThread its own dedicated guest PowerPC stack (from cThread+808 bottom & cThread+12 size)
+    // so concurrent cutscenes and streaming never corrupt the main thread's guest stack!
+    const uint32_t stackBot = Memory::Read32(threadObj + 808);
+    const uint32_t stackSz  = Memory::Read32(threadObj + 12);
+    if (stackBot >= 0x80000000u && stackSz >= 512 && Memory::Contains(stackBot, stackSz)) {
+        const uint32_t sp = ((stackBot + stackSz) & ~15u) - 32;
+        Memory::Write32(sp, 0);
+        Memory::Write32(sp + 4, 0);
+        target->cpu.gpr[1] = sp;
+    }
+
+    target->active = true;
+    target->done = false;
+    target->fiber = CreateFiber(0, CThreadFiberEntry, target);
+    if (!target->fiber) throw std::runtime_error("Failed to create guest cThread fiber.");
+
+    if (GetCurrentFiber() == mainFiber) {
+        SwitchToFiber(target->fiber);
+        PumpLoaderFiber();
+    }
     return true;
 }
 namespace {
@@ -451,45 +535,50 @@ std::vector<LoaderWaitFrame> loaderWaitFrames;
 }
 
 bool Ben10YieldLoaderWait(CpuContext* cpu) {
-    if (extendedGx && cpu->lr == 0x80193d54) {
-        Ben10ServiceYieldAudio(cpu, "cinematic skip yield");
-        return false;
-    }
-    // ProfileList and Load wait for GetMinLoadTime by yielding until OSGetTime reaches the deadline.
-    if (extendedGx && (cpu->lr == 0x80189cbc || cpu->lr == 0x8018a148 ||
-                       cpu->lr == 0x801a0ed4 || cpu->lr == 0x801a0fb4 || cpu->lr == 0x801a122c)) {
-        Ben10ServiceYieldAudio(cpu, "profile minimum-load-time yield");
-        return false;
-    }
-    if (!extendedGx || loaderWaitFrames.empty() ||
-        (cpu->lr != 0x80160be0 && cpu->lr != 0x80193e68)) return false;
-    // These synchronous load waits stay on the current translated call stack.
-    // Deliver IOS completions without entering the guest context switch path.
-    if (std::chrono::steady_clock::now() >= loaderWaitFrames.back().deadline) {
-        const auto loader = loaderWaitFrames.back().loader;
-        std::fprintf(stderr, "Guest loader wait timed out: caller=%08x loader=%08x running=%u.\n",
-                     cpu->lr, loader, Memory::Read8(loader + 812));
-        throw std::runtime_error("Background loading did not complete after servicing IOS replies.");
-    }
+    if (!extendedGx) return false;
+
+    Ben10ServiceYieldAudio(cpu, "cThread yield");
     CpuContext callback = *cpu;
     Ben10DrainIosReplies(&callback);
-    if (loaderFiber && !loaderFiberDone && GetCurrentFiber() == mainFiber) {
-        PumpLoaderFiber();
-    } else if (loaderFiber && GetCurrentFiber() == loaderFiber) {
+
+    // If a worker cThread yields (waiting on DVD stream, cutscene buffer, or audio), switch back to main fiber immediately!
+    if (IsRunningInCThreadFiber()) {
         SwitchToFiber(mainFiber);
-    } else {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return true;
     }
-    static bool reported = false;
-    if (!reported) {
-        std::fprintf(stderr, "Servicing loader wait without switching guest stacks.\n");
-        reported = true;
+
+    // Cinematic skip check and profile minimum-load-time polls.
+    if (cpu->lr == 0x80193d54 || cpu->lr == 0x80189cbc || cpu->lr == 0x8018a148 ||
+        cpu->lr == 0x801a0ed4 || cpu->lr == 0x801a0fb4 || cpu->lr == 0x801a122c) {
+        if (HasActiveCThreads()) PumpLoaderFiber();
+        return true;
+    }
+
+    // Check timeout only if inside tracked gcBackgroundLoader::Wait frame.
+    if (!loaderWaitFrames.empty() && cpu->lr == 0x80160be0) {
+        if (std::chrono::steady_clock::now() >= loaderWaitFrames.back().deadline) {
+            const auto loader = loaderWaitFrames.back().loader;
+            std::fprintf(stderr, "Guest loader wait timed out: caller=%08x loader=%08x running=%u.\n",
+                         cpu->lr, loader, Memory::Read8(loader + 812));
+            throw std::runtime_error("Background loading did not complete after servicing IOS replies.");
+        }
+    }
+
+    // Pump any active background loader / cutscene stream fibers without 15ms OS sleep stutter!
+    if (HasActiveCThreads()) {
+        PumpLoaderFiber();
+        return true;
+    }
+
+    if (cpu->lr == 0x80160be0 || cpu->lr == 0x80193e68 || cpu->lr == 0x8001b188) {
+        YieldProcessor();
+        return true;
     }
     return true;
 }
 void Ben10BeginLoaderWait(CpuContext* cpu) {
     loaderWaitFrames.push_back({cpu->gpr[1], cpu->lr, cpu->gpr[13], cpu->gpr[3],
-                                std::chrono::steady_clock::now() + std::chrono::seconds(5)});
+                                std::chrono::steady_clock::now() + std::chrono::seconds(30)});
 }
 
 void Ben10CheckLoaderWaitContext(uint32_t stack, uint32_t sda, uint32_t loader) {
@@ -606,15 +695,13 @@ bool Ben10CheckBootSleep(CpuContext* cpu) {
         Ben10DrainIosReplies(cpu);
         return true;
     }
-    if (loaderFiber && !loaderFiberDone) {
-        if (GetCurrentFiber() == mainFiber) {
-            PumpLoaderFiber();
-            return true;
-        }
-        if (GetCurrentFiber() == loaderFiber) {
-            SwitchToFiber(mainFiber);
-            return true;
-        }
+    if (IsRunningInCThreadFiber()) {
+        SwitchToFiber(mainFiber);
+        return true;
+    }
+    if (HasActiveCThreads()) {
+        PumpLoaderFiber();
+        return true;
     }
     std::fprintf(stderr, "Guest thread sleep: LR=%08x queue=%08x\n", cpu->lr, cpu->gpr[3]);
     throw std::runtime_error("Guest thread sleep requires an interrupt or scheduler backend.");

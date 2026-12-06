@@ -42,6 +42,7 @@ constexpr int kIdStatusText     = 113;
 constexpr int kIdDiscPathText   = 114;
 constexpr int kIdPadStatusText  = 115;
 constexpr int kIdProgress       = 116;
+constexpr int kIdScaleCombo     = 117;
 
 constexpr UINT kMsgGameExited      = WM_APP + 1;
 constexpr UINT kMsgExtractProgress = WM_APP + 2;
@@ -109,6 +110,7 @@ PadBindItem g_padItems[] = {
 
 HWND hBackendCombo   = nullptr;
 HWND hResCombo       = nullptr;
+HWND hScaleCombo     = nullptr;
 HWND hPresentCombo   = nullptr;
 HWND hVsyncCheck     = nullptr;
 HWND hUnlockFpsCheck = nullptr;
@@ -255,12 +257,16 @@ void SaveDisplaySettings() {
     int presSel = static_cast<int>(SendMessageW(hPresentCombo, CB_GETCURSEL, 0, 0));
     const wchar_t* present = (presSel == 1) ? L"IMMEDIATE" : (presSel == 2) ? L"FIFO" : L"MAILBOX";
 
+    int scaleSel = static_cast<int>(SendMessageW(hScaleCombo, CB_GETCURSEL, 0, 0));
+    const wchar_t* renderScale = (scaleSel == 1) ? L"1.5" : (scaleSel == 2) ? L"2.0" : (scaleSel == 3) ? L"0" : L"1.0";
+
     auto chk = [](HWND h) { return SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0"; };
 
     WritePrivateProfileStringW(L"Display", L"DiscDir", discDir.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Display", L"Backend", backend, ini.c_str());
     WritePrivateProfileStringW(L"Display", L"Width", std::to_wstring(kResolutions[resSel].width).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Display", L"Height", std::to_wstring(kResolutions[resSel].height).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Display", L"RenderScale", renderScale, ini.c_str());
     WritePrivateProfileStringW(L"Display", L"PresentMode", present, ini.c_str());
     WritePrivateProfileStringW(L"Display", L"VSync", chk(hVsyncCheck), ini.c_str());
     WritePrivateProfileStringW(L"Display", L"UnlockFPS", chk(hUnlockFpsCheck), ini.c_str());
@@ -313,6 +319,7 @@ void SetUiBusy(bool busy, const wchar_t* statusLabel = nullptr, bool marquee = f
     EnableWindow(hControlsBtn, !busy);
     EnableWindow(hBackendCombo, !busy);
     EnableWindow(hResCombo, !busy);
+    EnableWindow(hScaleCombo, !busy);
     EnableWindow(hPresentCombo, !busy);
     EnableWindow(hVsyncCheck, !busy);
     EnableWindow(hUnlockFpsCheck, !busy);
@@ -681,11 +688,15 @@ void LaunchGame(HWND owner) {
     int presSel = static_cast<int>(SendMessageW(hPresentCombo, CB_GETCURSEL, 0, 0));
     const wchar_t* present = (presSel == 1) ? L"IMMEDIATE" : (presSel == 2) ? L"FIFO" : L"MAILBOX";
 
+    int scaleSel = static_cast<int>(SendMessageW(hScaleCombo, CB_GETCURSEL, 0, 0));
+    const wchar_t* renderScale = (scaleSel == 1) ? L"1.5" : (scaleSel == 2) ? L"2.0" : (scaleSel == 3) ? L"0" : L"1.0";
+
     auto chk = [](HWND h) { return SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0"; };
 
     SetEnvironmentVariableW(L"BEN10_BACKEND", backend);
     SetEnvironmentVariableW(L"BEN10_WIDTH", std::to_wstring(kResolutions[resSel].width).c_str());
     SetEnvironmentVariableW(L"BEN10_HEIGHT", std::to_wstring(kResolutions[resSel].height).c_str());
+    SetEnvironmentVariableW(L"BEN10_RENDER_SCALE", renderScale);
     SetEnvironmentVariableW(L"BEN10_PRESENT", present);
     SetEnvironmentVariableW(L"BEN10_VSYNC", chk(hVsyncCheck));
     SetEnvironmentVariableW(L"BEN10_UNLOCK_FPS", chk(hUnlockFpsCheck));
@@ -737,11 +748,15 @@ void ApplySavedUiState() {
     int presIdx = (_wcsicmp(buf, L"IMMEDIATE") == 0) ? 1 : (_wcsicmp(buf, L"FIFO") == 0) ? 2 : 0;
     SendMessageW(hPresentCombo, CB_SETCURSEL, presIdx, 0);
 
+    GetPrivateProfileStringW(L"Display", L"RenderScale", L"1.0", buf, 64, ini.c_str());
+    int scaleIdx = (_wcsicmp(buf, L"1.5") == 0) ? 1 : (_wcsicmp(buf, L"2.0") == 0) ? 2 : (_wcsicmp(buf, L"0") == 0) ? 3 : 0;
+    SendMessageW(hScaleCombo, CB_SETCURSEL, scaleIdx, 0);
+
     auto setChk = [&](HWND h, const wchar_t* key, int defVal) {
         int v = static_cast<int>(GetPrivateProfileIntW(L"Display", key, defVal, ini.c_str()));
         SendMessageW(h, BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0);
     };
-    setChk(hVsyncCheck, L"VSync", 1);
+    setChk(hVsyncCheck, L"VSync", 0);
     setChk(hUnlockFpsCheck, L"UnlockFPS", 0);
     setChk(hWidescreenChk, L"Widescreen", 1);
     setChk(hBorderlessChk, L"Borderless", 0);
@@ -767,7 +782,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         hBrowseBtn = makeCtrl(L"BUTTON", L"Pilih Folder...", BS_PUSHBUTTON, 324, 56, 96, 24, kIdBrowseDisc);
         hExtractBtn = makeCtrl(L"BUTTON", L"Ekstrak ISO...", BS_PUSHBUTTON, 426, 56, 98, 24, kIdExtractIso);
 
-        makeCtrl(L"BUTTON", L"Pengaturan Grafis & Performa", BS_GROUPBOX, 16, 106, 520, 146, 0);
+        makeCtrl(L"BUTTON", L"Pengaturan Grafis & Performa", BS_GROUPBOX, 16, 106, 520, 174, 0);
         makeCtrl(L"STATIC", L"Backend API:", SS_LEFT, 28, 130, 85, 18, 0);
         hBackendCombo = makeCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 118, 126, 145, 120, kIdBackendCombo);
         SendMessageW(hBackendCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Vulkan (Default)"));
@@ -780,26 +795,33 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(hResCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(r.label));
         }
 
-        makeCtrl(L"STATIC", L"Present Mode:", SS_LEFT, 28, 162, 85, 18, 0);
-        hPresentCombo = makeCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 118, 158, 260, 120, kIdPresentCombo);
+        makeCtrl(L"STATIC", L"Render Scale:", SS_LEFT, 28, 160, 85, 18, 0);
+        hScaleCombo = makeCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 118, 156, 260, 120, kIdScaleCombo);
+        SendMessageW(hScaleCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"1.0x Cepat (Stabil 60 FPS - iGPU)"));
+        SendMessageW(hScaleCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"1.5x Tajam (HD)"));
+        SendMessageW(hScaleCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"2.0x Ultra (GPU Dedicated)"));
+        SendMessageW(hScaleCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Auto (Ikuti Resolusi Window)"));
+
+        hVsyncCheck     = makeCtrl(L"BUTTON", L"VSync", BS_AUTOCHECKBOX, 392, 158, 65, 20, kIdVsyncCheck);
+        hAudioCheck     = makeCtrl(L"BUTTON", L"Audio", BS_AUTOCHECKBOX, 462, 158, 62, 20, kIdAudioCheck);
+
+        makeCtrl(L"STATIC", L"Present Mode:", SS_LEFT, 28, 190, 85, 18, 0);
+        hPresentCombo = makeCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 118, 186, 260, 120, kIdPresentCombo);
         SendMessageW(hPresentCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Mailbox (Anti-30FPS Drop / Mulus)"));
         SendMessageW(hPresentCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Immediate (Low Latency)"));
         SendMessageW(hPresentCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"FIFO (Standard VSync)"));
 
-        hVsyncCheck     = makeCtrl(L"BUTTON", L"VSync", BS_AUTOCHECKBOX, 392, 160, 65, 20, kIdVsyncCheck);
-        hAudioCheck     = makeCtrl(L"BUTTON", L"Audio", BS_AUTOCHECKBOX, 462, 160, 62, 20, kIdAudioCheck);
+        hWidescreenChk  = makeCtrl(L"BUTTON", L"Widescreen 16:9", BS_AUTOCHECKBOX, 28, 222, 125, 20, kIdWidescreenChk);
+        hBorderlessChk  = makeCtrl(L"BUTTON", L"Borderless Fullscreen", BS_AUTOCHECKBOX, 165, 222, 155, 20, kIdBorderlessChk);
+        hUnlockFpsCheck = makeCtrl(L"BUTTON", L"Unlock FPS (Experimental)", BS_AUTOCHECKBOX, 332, 222, 190, 20, kIdUnlockFpsCheck);
 
-        hWidescreenChk  = makeCtrl(L"BUTTON", L"Widescreen 16:9", BS_AUTOCHECKBOX, 28, 194, 125, 20, kIdWidescreenChk);
-        hBorderlessChk  = makeCtrl(L"BUTTON", L"Borderless Fullscreen", BS_AUTOCHECKBOX, 165, 194, 155, 20, kIdBorderlessChk);
-        hUnlockFpsCheck = makeCtrl(L"BUTTON", L"Unlock FPS (Experimental)", BS_AUTOCHECKBOX, 332, 194, 190, 20, kIdUnlockFpsCheck);
+        hPadStatusText = makeCtrl(L"STATIC", L"", SS_LEFT, 28, 252, 495, 18, kIdPadStatusText);
 
-        hPadStatusText = makeCtrl(L"STATIC", L"", SS_LEFT, 28, 224, 495, 18, kIdPadStatusText);
-
-        hControlsBtn = makeCtrl(L"BUTTON", L"Atur Kontrol && Gamepad...", BS_PUSHBUTTON, 16, 264, 175, 38, kIdControlsBtn);
-        hPlayBtn     = makeCtrl(L"BUTTON", L"Play Game", BS_DEFPUSHBUTTON, 202, 264, 334, 38, kIdPlayBtn);
+        hControlsBtn = makeCtrl(L"BUTTON", L"Atur Kontrol && Gamepad...", BS_PUSHBUTTON, 16, 292, 175, 38, kIdControlsBtn);
+        hPlayBtn     = makeCtrl(L"BUTTON", L"Play Game", BS_DEFPUSHBUTTON, 202, 292, 334, 38, kIdPlayBtn);
 
         hProgress = CreateWindowExW(0, PROGRESS_CLASSW, nullptr, WS_CHILD,
-                                    16, 310, 520, 16, hwnd,
+                                    16, 338, 520, 16, hwnd,
                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdProgress)),
                                     nullptr, nullptr);
 
@@ -875,7 +897,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
 
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Ben 10: Alien Force - PC Recompile Launcher",
                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                                CW_USEDEFAULT, CW_USEDEFAULT, 568, 376,
+                                CW_USEDEFAULT, CW_USEDEFAULT, 568, 404,
                                 nullptr, nullptr, hInst, nullptr);
     ShowWindow(hwnd, nCmdShow);
 
