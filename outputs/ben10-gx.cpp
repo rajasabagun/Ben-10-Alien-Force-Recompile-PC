@@ -16,6 +16,7 @@
 #include <windows.h>
 
 bool Ben10HasIosReplies();
+void Ben10NotifyAuroraViRetrace();
 void Ben10ServiceAudioDma(CpuContext*, uint32_t, const char*);
 void Ben10WaitForViAudio(CpuContext*, uint32_t);
 void Ben10ServiceCheckpointAudio(CpuContext*, uint32_t, const char*);
@@ -51,6 +52,7 @@ std::filesystem::path tracePath;
 std::vector<uint8_t> trace;
 using AuroraSubmit = int (*)(const uint8_t*, size_t, bool);
 AuroraSubmit submitToAurora = nullptr;
+void (*auroraViNotify)() = nullptr;
 unsigned (*vertexSize)(unsigned) = nullptr;
 int (*bindDrawArrays)(const uint8_t*, unsigned, const uint8_t* const*, const size_t*) = nullptr;
 std::array<const uint8_t*, 16> arrayBases{};
@@ -504,6 +506,7 @@ void Ben10CheckLoaderWaitReturn(uint32_t stack, uint32_t sda, uint32_t loader) {
     loaderWaitFrames.pop_back();
 }
 void Ben10DeliverViRetrace(CpuContext* cpu, uint32_t stack) {
+    if (auroraViNotify) auroraViNotify();
     static auto statsStart = std::chrono::steady_clock::now();
     static unsigned statsRetraces = 0;
     ++statsRetraces;
@@ -569,6 +572,7 @@ void Ben10DeliverViRetrace(CpuContext* cpu, uint32_t stack) {
 void Ben10SetGxTracePath(const std::filesystem::path& path) { tracePath = path; }
 
 void Ben10SetAuroraSubmit(AuroraSubmit submit) { submitToAurora = submit; }
+void Ben10SetAuroraViNotify(void (*notify)()) { auroraViNotify = notify; }
 void Ben10SetAuroraArrayBinding(int (*bind)(const uint8_t*, unsigned, const uint8_t* const*, const size_t*)) { bindDrawArrays = bind; }
 void Ben10SetAuroraVertexSize(unsigned (*size)(unsigned)) { vertexSize = size; }
 void Ben10TrackTexCopySource(CpuContext* cpu) {
@@ -601,6 +605,16 @@ bool Ben10CheckBootSleep(CpuContext* cpu) {
     if (Ben10HasIosReplies()) {
         Ben10DrainIosReplies(cpu);
         return true;
+    }
+    if (loaderFiber && !loaderFiberDone) {
+        if (GetCurrentFiber() == mainFiber) {
+            PumpLoaderFiber();
+            return true;
+        }
+        if (GetCurrentFiber() == loaderFiber) {
+            SwitchToFiber(mainFiber);
+            return true;
+        }
     }
     std::fprintf(stderr, "Guest thread sleep: LR=%08x queue=%08x\n", cpu->lr, cpu->gpr[3]);
     throw std::runtime_error("Guest thread sleep requires an interrupt or scheduler backend.");

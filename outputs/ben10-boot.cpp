@@ -25,6 +25,7 @@ void Ben10ReportGxStartup();
 void Ben10SetGxTracePath(const std::filesystem::path& path);
 void Ben10LoadSaveImage(const std::filesystem::path& cache);
 void Ben10SetAuroraSubmit(int (*submit)(const uint8_t*, size_t, bool));
+void Ben10SetAuroraViNotify(void (*)());
 void Ben10SetContinuousGx(bool continuous, unsigned copyLimit);
 void Ben10SetAuroraArrayBinding(int (*bind)(const uint8_t*, unsigned, const uint8_t* const*, const size_t*));
 void Ben10SetAuroraVertexSize(unsigned (*size)(unsigned));
@@ -94,10 +95,45 @@ namespace {
 int runtimeExitCode = EXIT_SUCCESS;
 bool keyboardRemote = false;
 void (*readRemoteButtons)(uint32_t*) = nullptr;
+bool (*readAuroraGamepad)(unsigned, uint32_t*, uint32_t*, uint32_t*) = nullptr;
 }
 
 namespace {
-bool PollXInput(uint32_t chan, uint32_t& outBtns, uint32_t& outStickX, uint32_t& outStickY) {
+struct PadBindConfig {
+    WORD btnA = XINPUT_GAMEPAD_A;
+    WORD btnB = XINPUT_GAMEPAD_B;
+    WORD btn1 = XINPUT_GAMEPAD_X;
+    WORD btn2 = XINPUT_GAMEPAD_Y;
+    WORD btnPlus = XINPUT_GAMEPAD_START;
+    WORD btnMinus = XINPUT_GAMEPAD_BACK;
+    WORD btnZ = XINPUT_GAMEPAD_LEFT_SHOULDER;
+    WORD btnC = XINPUT_GAMEPAD_RIGHT_SHOULDER;
+};
+
+const PadBindConfig& GetPadBinds() {
+    static const PadBindConfig cfg = [] {
+        PadBindConfig c{};
+        wchar_t exePath[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+            const auto ini = (std::filesystem::path(exePath).parent_path() / L"ben10-settings.ini").wstring();
+            auto rd = [&](const wchar_t* k, WORD defVal) -> WORD {
+                return static_cast<WORD>(GetPrivateProfileIntW(L"Gamepad", k, defVal, ini.c_str()));
+            };
+            c.btnA = rd(L"BtnA", c.btnA);
+            c.btnB = rd(L"BtnB", c.btnB);
+            c.btn1 = rd(L"Btn1", c.btn1);
+            c.btn2 = rd(L"Btn2", c.btn2);
+            c.btnPlus = rd(L"BtnPlus", c.btnPlus);
+            c.btnMinus = rd(L"BtnMinus", c.btnMinus);
+            c.btnZ = rd(L"BtnZ", c.btnZ);
+            c.btnC = rd(L"BtnC", c.btnC);
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+bool PollGamepad(uint32_t chan, uint32_t& outBtns, uint32_t& outStickX, uint32_t& outStickY) {
     if (chan > 1) return false;
     using FnXInputGetState = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
     static FnXInputGetState fnGetState = []() -> FnXInputGetState {
@@ -105,38 +141,47 @@ bool PollXInput(uint32_t chan, uint32_t& outBtns, uint32_t& outStickX, uint32_t&
         if (!mod) mod = LoadLibraryW(L"xinput9_1_0.dll");
         return mod ? reinterpret_cast<FnXInputGetState>(GetProcAddress(mod, "XInputGetState")) : nullptr;
     }();
-    if (!fnGetState) return false;
-    XINPUT_STATE xs{};
-    if (fnGetState(chan, &xs) != ERROR_SUCCESS) return false;
-    const WORD b = xs.Gamepad.wButtons;
-    uint32_t wpad = 0;
-    if (b & XINPUT_GAMEPAD_DPAD_LEFT) wpad |= 0x0001;
-    if (b & XINPUT_GAMEPAD_DPAD_RIGHT) wpad |= 0x0002;
-    if (b & XINPUT_GAMEPAD_DPAD_DOWN) wpad |= 0x0004;
-    if (b & XINPUT_GAMEPAD_DPAD_UP) wpad |= 0x0008;
-    if (b & XINPUT_GAMEPAD_START) wpad |= 0x0010;      // Plus
-    if (b & XINPUT_GAMEPAD_BACK) wpad |= 0x1000;       // Minus
-    if (b & XINPUT_GAMEPAD_A) wpad |= 0x0800;          // A
-    if (b & XINPUT_GAMEPAD_B) wpad |= 0x0400;          // B
-    if (b & XINPUT_GAMEPAD_X) wpad |= 0x0200;          // 1
-    if (b & XINPUT_GAMEPAD_Y) wpad |= 0x0100;          // 2
-    if (b & XINPUT_GAMEPAD_LEFT_SHOULDER) wpad |= 0x2000; // Nunchuk Z
-    if (b & XINPUT_GAMEPAD_RIGHT_SHOULDER) wpad |= 0x4000; // Nunchuk C
-    outBtns = wpad;
+    if (fnGetState) {
+        XINPUT_STATE xs{};
+        if (fnGetState(chan, &xs) == ERROR_SUCCESS) {
+            const auto& cfg = GetPadBinds();
+            const WORD b = xs.Gamepad.wButtons;
+            uint32_t wpad = 0;
+            if (b & XINPUT_GAMEPAD_DPAD_LEFT) wpad |= 0x0001;
+            if (b & XINPUT_GAMEPAD_DPAD_RIGHT) wpad |= 0x0002;
+            if (b & XINPUT_GAMEPAD_DPAD_DOWN) wpad |= 0x0004;
+            if (b & XINPUT_GAMEPAD_DPAD_UP) wpad |= 0x0008;
+            if (b & cfg.btnPlus) wpad |= 0x0010;
+            if (b & cfg.btnMinus) wpad |= 0x1000;
+            if (b & cfg.btnA) wpad |= 0x0800;
+            if (b & cfg.btnB) wpad |= 0x0400;
+            if (b & cfg.btn1) wpad |= 0x0200;
+            if (b & cfg.btn2) wpad |= 0x0100;
+            if ((b & cfg.btnZ) || xs.Gamepad.bLeftTrigger > 60) wpad |= 0x2000;
+            if ((b & cfg.btnC) || xs.Gamepad.bRightTrigger > 60) wpad |= 0x4000;
+            outBtns = wpad;
 
-    auto normAxis = [](SHORT v) -> uint32_t {
-        if (v > -7849 && v < 7849) return 0;
-        float f = static_cast<float>(v) / 32767.0f;
-        if (f > 1.0f) f = 1.0f;
-        if (f < -1.0f) f = -1.0f;
-        uint32_t bits = 0;
-        std::memcpy(&bits, &f, 4);
-        return bits;
-    };
-    outStickX = normAxis(xs.Gamepad.sThumbLX);
-    outStickY = normAxis(xs.Gamepad.sThumbLY);
-    return true;
+            auto normAxis = [](SHORT v) -> uint32_t {
+                if (v > -7849 && v < 7849) return 0;
+                float f = static_cast<float>(v) / 32767.0f;
+                if (f > 1.0f) f = 1.0f;
+                if (f < -1.0f) f = -1.0f;
+                uint32_t bits = 0;
+                std::memcpy(&bits, &f, 4);
+                return bits;
+            };
+            outStickX = normAxis(xs.Gamepad.sThumbLX);
+            outStickY = normAxis(xs.Gamepad.sThumbLY);
+            return true;
+        }
+    }
+    if (readAuroraGamepad) {
+        return readAuroraGamepad(chan, &outBtns, &outStickX, &outStickY);
+    }
+    return false;
 }
+
+uint32_t prevPadBtns[2]{};
 }
 
 bool Ben10ProbeKeyboardRemote(CpuContext* cpu) {
@@ -144,7 +189,7 @@ bool Ben10ProbeKeyboardRemote(CpuContext* cpu) {
     if (!keyboardRemote || chan > 1) return false;
     if (chan == 1) {
         uint32_t b = 0, sx = 0, sy = 0;
-        if (!PollXInput(1, b, sx, sy)) return false;
+        if (!PollGamepad(1, b, sx, sy)) return false;
     }
     const uint32_t type = cpu->gpr[4];
     if (type && Memory::Contains(type, 4)) Memory::Write32(type, 1); // WPAD_DEV_FREESTYLE
@@ -157,7 +202,7 @@ bool Ben10GetKeyboardRemoteInfo(CpuContext* cpu) {
     if (!keyboardRemote || chan > 1) return false;
     if (chan == 1) {
         uint32_t b = 0, sx = 0, sy = 0;
-        if (!PollXInput(1, b, sx, sy)) return false;
+        if (!PollGamepad(1, b, sx, sy)) return false;
     }
     const auto out = cpu->gpr[4];
     cpu->gpr[3] = static_cast<uint32_t>(-4);
@@ -176,15 +221,27 @@ bool Ben10ReadKeyboardRemote(CpuContext* cpu) {
     constexpr unsigned statusSize = 132;
     const uint32_t out = cpu->gpr[4];
     uint32_t xBtns = 0, xStickX = 0, xStickY = 0;
-    bool hasPad = PollXInput(chan, xBtns, xStickX, xStickY);
-    if (chan == 1 && !hasPad) return false;
+    bool hasPad = PollGamepad(chan, xBtns, xStickX, xStickY);
+    if (chan == 1 && !hasPad) {
+        prevPadBtns[1] = 0;
+        return false;
+    }
 
     cpu->gpr[3] = 0;
     if (!cpu->gpr[5] || !out || !Memory::Contains(out, statusSize)) return true;
 
     uint32_t buttons[3]{};
-    if (chan == 0) readRemoteButtons(buttons);
-    buttons[0] |= xBtns;
+    if (chan == 0 && readRemoteButtons) readRemoteButtons(buttons);
+    if (hasPad) {
+        const uint32_t padPressed = xBtns & ~prevPadBtns[chan];
+        const uint32_t padReleased = prevPadBtns[chan] & ~xBtns;
+        prevPadBtns[chan] = xBtns;
+        buttons[0] |= xBtns;
+        buttons[1] |= padPressed;
+        buttons[2] |= padReleased;
+    } else {
+        prevPadBtns[chan] = 0;
+    }
 
     for (unsigned offset = 0; offset < statusSize; offset += 4) Memory::Write32(out + offset, 0);
     Memory::Write32(out, buttons[0] & 0xffff);
@@ -348,6 +405,7 @@ public:
 
     void Stop() {
         Ben10SetAuroraSubmit(nullptr);
+        Ben10SetAuroraViNotify(nullptr);
         Ben10SetAuroraArrayBinding(nullptr);
         Ben10SetAuroraVertexSize(nullptr);
         Ben10SetAuroraTextureCopy(nullptr);
@@ -382,6 +440,7 @@ public:
         initialized_ = true;
         shutdown_ = shutdown;
         Ben10SetAuroraSubmit(submit);
+        Ben10SetAuroraViNotify(reinterpret_cast<void (*)()>(GetProcAddress(module_, "Ben10AuroraNotifyViRetrace")));
         Ben10SetAuroraVertexSize(vertexSize);
         Ben10SetAuroraArrayBinding(reinterpret_cast<int (*)(const uint8_t*, unsigned, const uint8_t* const*, const size_t*)>(
             GetProcAddress(module_, "Ben10AuroraBindDrawArrays")));
@@ -390,6 +449,8 @@ public:
         Ben10SetAuroraTextureCopy(reinterpret_cast<unsigned (*)(const void*, size_t, const uint32_t*, const uint32_t*)>(
             GetProcAddress(module_, "Ben10AuroraPrepareTextureCopy")));
         readRemoteButtons = readButtons;
+        readAuroraGamepad = reinterpret_cast<bool (*)(unsigned, uint32_t*, uint32_t*, uint32_t*)>(
+            GetProcAddress(module_, "Ben10AuroraReadGamepad"));
     }
 
 private:
@@ -433,11 +494,33 @@ void InitializeBootInfo() {
     };
     for (const auto& word : words) Memory::Write32(word.address, word.value);
 }
+void LoadSettingsIniDefaults() {
+    const auto iniPath = (ExecutableFolder() / L"ben10-settings.ini").wstring();
+    if (!std::filesystem::exists(iniPath)) return;
+    auto applyKey = [&](const wchar_t* iniKey, const wchar_t* envName) {
+        wchar_t existing[16]{};
+        if (GetEnvironmentVariableW(envName, existing, 16) > 0) return;
+        wchar_t val[64]{};
+        if (GetPrivateProfileStringW(L"Display", iniKey, L"", val, 64, iniPath.c_str()) > 0) {
+            SetEnvironmentVariableW(envName, val);
+        }
+    };
+    applyKey(L"Backend", L"BEN10_BACKEND");
+    applyKey(L"Width", L"BEN10_WIDTH");
+    applyKey(L"Height", L"BEN10_HEIGHT");
+    applyKey(L"VSync", L"BEN10_VSYNC");
+    applyKey(L"PresentMode", L"BEN10_PRESENT");
+    applyKey(L"UnlockFPS", L"BEN10_UNLOCK_FPS");
+    applyKey(L"Widescreen", L"BEN10_WIDESCREEN");
+    applyKey(L"Borderless", L"BEN10_BORDERLESS");
+    applyKey(L"Audio", L"BEN10_AUDIO");
+}
 }
 
 void Ben10FinishAudio();
 
 int main(int argc, char** argv) {
+    LoadSettingsIniDefaults();
     const bool directLaunch = argc == 1;
     const bool audioInit = argc == 2 && std::string_view(argv[1]) == "--audio-init";
     const bool discCheck = argc >= 2 && std::string_view(argv[1]) == "--disc-check";
